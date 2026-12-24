@@ -6,6 +6,7 @@ from pathlib import Path
 from esphome.__main__ import generate_cpp_contents
 from esphome.config import load_config
 from esphome.core import CORE
+from esphome.core.config import DEVICE_SCHEMA
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = """
@@ -30,6 +31,11 @@ external_components:
       path: {ROOT / "components"}
 """
 )
+
+
+def entity_count(domain):
+    name = f"ESPHOME_ENTITY_{domain.upper()}_COUNT"
+    return next((int(str(d.value)) for d in CORE.defines if d.name == name), 0)
 
 
 class ConfigurationTest(unittest.TestCase):
@@ -77,7 +83,7 @@ class ConfigurationTest(unittest.TestCase):
             ("switch", 0),
             ("button", 0),
         ):
-            self.assertEqual(CORE.cpp_main_section.count(f"App.register_{domain}("), count)
+            self.assertEqual(entity_count(domain), count, domain)
 
     def test_zones_register_devices_without_areas(self):
         config = self.valid(BASE + "myair:\n  zones:\n    - zone: 1\n      name: Living Room\n")
@@ -89,13 +95,16 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(config["esphome"]["areas"], [])
         self.assertNotIn("area_id", devices[0])
         self.assertNotIn("set_area_id(", CORE.cpp_main_section)
-        self.assertIn("App.register_device(myair_zone_1)", CORE.cpp_main_section)
+        if "relation" in DEVICE_SCHEMA.schema:
+            self.assertEqual(devices[0]["relation"], "child")
+            self.assertIn("USE_DEVICE_RELATION_ALL_CHILD", {d.name for d in CORE.defines})
         self.assertEqual(CORE.cpp_main_section.count("set_device_(myair_zone_1)"), 6)
         self.assertNotIn("device_id", config["myair"]["climate"])
         for diagnostic in config["myair"]["diagnostics"].values():
             self.assertNotIn("device_id", diagnostic)
 
     def test_generated_devices_coexist_with_other_devices(self):
+        relation = "      relation: via\n" if "relation" in DEVICE_SCHEMA.schema else ""
         config = self.valid(
             BASE.replace(
                 "  name: config-test\n",
@@ -103,7 +112,8 @@ class ConfigurationTest(unittest.TestCase):
   devices:
     - id: utility
       name: Utility
-""",
+"""
+                + relation,
             )
             + """
 sensor:
@@ -121,9 +131,10 @@ myair:
             [str(d["id"]) for d in config["esphome"]["devices"]],
             ["utility", "myair_zone_7", "myair_zone_2"],
         )
-        self.assertEqual(CORE.cpp_main_section.count("App.register_device("), 3)
         defines = {d.name: str(d.value) for d in CORE.defines}
         self.assertEqual(defines["ESPHOME_DEVICE_COUNT"], "3")
+        if relation:
+            self.assertIn("USE_DEVICE_RELATION", defines)
         self.assertNotIn("USE_AREAS", defines)
         self.assertIn("set_device_(utility)", CORE.cpp_main_section)
 
@@ -133,7 +144,13 @@ myair:
             generate_cpp_contents(config)
             cpp = CORE.cpp_main_section
             devices = sorted(re.findall(r"(myair_zone_\d+)->set_device_id\((\d+)(?:UL)?\)", cpp))
-            entities = sorted(re.findall(r'App.register_(\w+)\(\w+, "([^"]*)", (\d+)(?:UL)?,', cpp))
+            entities = sorted(
+                re.findall(
+                    r"(?:register|configure)_(\w+)\(\w+, "
+                    r'(?:ESPHOME_PSTR\()?"([^"]*)"\)?, (\d+)(?:UL)?,',
+                    cpp,
+                )
+            )
             self.assertEqual(len(devices), 2)
             self.assertTrue(entities)
             return devices, entities
@@ -213,9 +230,9 @@ myair:
         self.assertIn(
             "living_climate->set_visual_max_temperature_override(28", CORE.cpp_main_section
         )
-        self.assertIn(
-            'App.register_sensor(living_temperature, "Sitting Room Temperature"',
+        self.assertRegex(
             CORE.cpp_main_section,
+            r'sensor\(living_temperature, (?:ESPHOME_PSTR\()?"Sitting Room Temperature"',
         )
 
     def test_defaults_can_be_disabled_without_removing_zone_state(self):
@@ -234,8 +251,8 @@ myair:
         )
         generate_cpp_contents(config)
         for domain in ("climate", "number", "switch", "button"):
-            self.assertNotIn(f"App.register_{domain}(", CORE.cpp_main_section)
-        self.assertEqual(CORE.cpp_main_section.count("App.register_sensor("), 3)
+            self.assertEqual(entity_count(domain), 0, domain)
+        self.assertEqual(entity_count("sensor"), 3)
         self.assertEqual(CORE.cpp_main_section.count("->add_zone("), 1)
         self.assertIn("->set_sensor(6, 71790)", CORE.cpp_main_section)
 
@@ -259,8 +276,8 @@ myair:
             self.assertNotIn(key, zone)
         self.assertIn('3, "Garage", false);', CORE.cpp_main_section)
         self.assertIn("->set_airflow_weight(3, 0.5", CORE.cpp_main_section)
-        self.assertIn("App.register_cover(", CORE.cpp_main_section)
-        self.assertNotIn("App.register_climate(myair_zoneclimate", CORE.cpp_main_section)
+        self.assertEqual(entity_count("cover"), 1)
+        self.assertNotIn("new(myair_zoneclimate", CORE.cpp_main_section)
 
     def test_sensor_options_need_a_sensor(self):
         for zone in (
@@ -279,7 +296,7 @@ myair:
         generate_cpp_contents(config)
         self.assertEqual(config["myair"]["zones"], [])
         self.assertNotIn("->add_zone(", CORE.cpp_main_section)
-        self.assertEqual(CORE.cpp_main_section.count("App.register_climate("), 1)
+        self.assertEqual(entity_count("climate"), 1)
 
     def test_zone_definitions_reject_conflicts(self):
         cases = (
@@ -317,7 +334,7 @@ myair:
             "switch",
             "button",
         ):
-            self.assertIn(f"App.register_{domain}(", CORE.cpp_main_section)
+            self.assertGreater(entity_count(domain), 0, domain)
         hub = config["myair"]
         for entity in hub["diagnostics"].values():
             self.assertEqual(entity["entity_category"], "diagnostic")
@@ -340,7 +357,10 @@ myair:
                     self.assertEqual(str(zone[key]["device_id"]), expected)
             for diagnostic in zone.get("diagnostics", {}).values():
                 self.assertEqual(str(diagnostic["device_id"]), expected)
-        self.assertIn("set_step(5", CORE.cpp_main_section)
+        self.assertRegex(
+            CORE.cpp_global_section + CORE.cpp_main_section,
+            r"set_step\(5|\{0\.0f, 100\.0f, 5\.0f\}",
+        )
         self.assertIn("->set_airflow_weight(1, 2", CORE.cpp_main_section)
         self.assertEqual(hub["zones"][0]["climate"]["name"], "Climate")
         self.assertEqual(hub["zones"][2]["climate"]["name"], "Climate")

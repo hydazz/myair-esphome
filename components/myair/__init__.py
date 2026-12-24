@@ -303,9 +303,10 @@ def add_diagnostics(config):
 
 def add_devices(config):
     for zone in config["zones"]:
-        zone["device"] = AutoLoad(
-            DEVICE_SCHEMA({CONF_ID: f"myair_zone_{zone['zone']}", CONF_NAME: zone[CONF_NAME]})
-        )
+        device = {CONF_ID: f"myair_zone_{zone['zone']}", CONF_NAME: zone[CONF_NAME]}
+        if "relation" in DEVICE_SCHEMA.schema:
+            device["relation"] = "child"
+        zone["device"] = AutoLoad(DEVICE_SCHEMA(device))
     return config
 
 
