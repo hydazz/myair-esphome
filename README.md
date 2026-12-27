@@ -108,15 +108,17 @@ Hiding an entity leaves the zone under control. The main climate can also be cus
 
 ## Control
 
-The main climate sets mode and fan speed. Each room has a heat-to/cool-to range, in whole degrees with at least 2 °C between them. Main target changes apply to every temperature room, including rooms that are off; rooms can then be adjusted individually. Changing mode preserves those ranges.
+The main climate sets mode and fan speed. Each room has a heat-to/cool-to range, in whole degrees with at least 2 °C between them. Main target changes apply to every temperature room, including rooms that are off. You can then adjust rooms individually. Changing mode preserves those ranges.
 
-The AC regulates against one **reference zone**, whose damper stays at its maximum. The ESP picks the room furthest past its target. Once that room is satisfied, it can move the reference to another room still needing air, with 10 minutes between moves. Turning the reference room off triggers a handover immediately. Other rooms use the box's proportional damper loop; the ESP can trim their setpoints by 1 °C to help rooms falling behind.
+The **reference zone** controls the AC and its damper stays at its maximum. At startup the ESP picks the eligible room furthest past its target, even if the previous reference stayed open at shutdown. Once the reference is satisfied, another room more than 0.3 °C past its target can take over, with 10 minutes between moves. Turning the reference room off bypasses that wait.
 
-In **Auto**, room demand decides heating or cooling. Changeover needs 15 minutes without demand on the current side and a room at least 1 °C past the opposite target. **Auto fan** follows demand and estimated open airflow, stepping up at most every 10 minutes and down every 20. It drops sooner if too few dampers are open. Manually selected fan speeds stay put.
+Other rooms use the box's proportional damper loop. The ESP can temporarily trim their setpoints by 1 °C to help rooms falling behind. When a room takes over, the ESP restores its calibrated target in the same batch that selects it as the reference. The AC gets that same target. The room's saved range never changes during regulation.
 
-Heavily throttled rooms, at or below 15% of the largest zone's estimated airflow, can't become the reference or run the AC alone. They get air while another zone runs it. Constant zones open as needed to make up the box's minimum total damper opening. The thresholds are starting values from my house; [controller.cpp](components/myair/controller.cpp) has the details.
+In **Auto**, the ESP weighs room demand by estimated airflow to choose a starting direction. The changeover hold starts when the ESP commands heating or cooling for an eligible room. Switching direction needs 15 minutes without a call on the current side and a room at least 1 °C past its opposite target. **Auto fan** follows demand and estimated open airflow, stepping up at most every 10 minutes and down every 20. It drops sooner if too few dampers are open. Manually selected fan speeds stay put.
 
-Turning the last eligible room or airflow zone off requests AC Off. Shutdown leaves the dampers and reference alone because the indoor fan may still be running. With only airflow zones on, the AC uses its own thermostat and saved setpoint; Auto becomes the AC's native Auto mode.
+Heavily throttled rooms, at or below 15% of the largest zone's estimated airflow, can't become the reference or run the AC alone. They get air while another zone runs it. Installer-designated constant zones make up shortfalls in total damper opening. The ESP waits for the box to confirm the replacement air path and required constant zones before closing the old path. Damper commands only estimate airflow. See [controller.cpp](components/myair/controller.cpp) for the thresholds.
+
+Turning the last eligible room or airflow zone off requests AC Off. Shutdown leaves the dampers and reference alone because the indoor fan may still be running. With only airflow zones on, the AC uses its own thermostat and saved setpoint. Auto becomes the AC's native Auto mode.
 
 First boot starts with the AC and all configured zones off. Balancing limits and constant-zone assignments stay in the control box.
 

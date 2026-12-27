@@ -59,23 +59,26 @@ class Controller {
 
  private:
   enum class Side : uint8_t { COOL, HEAT };
+  struct Direction {
+    Side side;
+    uint32_t last_call;
+  };
   uint8_t zone_count_() const;
   bool sensor_zone_(uint8_t zone) const;
   bool on_(uint8_t zone) const { return zone <= 10 && rooms_[zone] && rooms_[zone]->on; }
   bool airflow_on_(uint8_t zone) const { return zone <= 10 && airflows_[zone] && airflows_[zone]->on; }
   bool constant_(uint8_t zone) const;
-  uint16_t shortfall_() const;
+  uint8_t constant_minimum_() const;
+  uint8_t airflow_path_() const;
   float error_(uint8_t zone, Side side) const;
   float weight_(uint8_t zone) const;
-  bool carries_(uint8_t zone) const;
-  // An on room with a readable temperature that carries the AC: it can run the AC and choose Auto's side, and once open
-  // it is a candidate for the reference.
-  bool carrying_(uint8_t zone) const;
-  bool candidate_(uint8_t zone) const;
-  Side choose_side_(uint32_t now);
+  // A room can influence Auto and be selected as the next reference before the box confirms it open.
+  bool eligible_(uint8_t zone) const;
+  Direction choose_side_(uint32_t now) const;
   void trim_(uint32_t now, Side side, uint8_t reference);
   uint8_t choose_reference_(uint32_t now, Side side) const;
   uint8_t choose_fan_(uint32_t now, Side side) const;
+  bool queue_zones_(uint8_t path, Side side, uint8_t mode);
   void observe_(uint32_t now);
 
   Session &session_;
@@ -86,8 +89,7 @@ class Controller {
   float ac_setpoint_{24};
   std::array<float, 11> offsets_{};
   std::array<float, 11> airflow_weights_{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-  std::optional<Side> auto_side_;
-  uint32_t last_call_{};
+  std::optional<Direction> auto_direction_;
   // How far each open zone's setpoint in the control box sits past its room's edge, toward more conditioning (°C).
   std::array<float, 11> trims_{};
   std::array<uint32_t, 11> trim_changed_{};

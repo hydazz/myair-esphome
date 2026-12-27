@@ -280,23 +280,28 @@ static void test_power_follows_rooms_and_unmanaged_zones() {
   CHECK(writes[0].data[0] == 1 && writes[0].data[1] == 1 && writes[0].data[2] == 1 && writes[0].data[4] == 1);
 }
 
-static void test_room_opens_before_it_becomes_reference() {
+static void test_start_opens_the_room_furthest_from_target() {
   Bus bus;
   ready(bus, 2);
   set_open(bus, 2, false);
   Controller controller(bus.session);
-  controller.set_mode(Mode::COOL);
   controller.set_fan(Fan::LOW);
-  CHECK(controller.set_room(1, {false, 20, 24}));
-  CHECK(controller.set_room(2, {false, 20, 24}));
-  settle(bus, controller);
-  CHECK(bus.session.bank().find(5)->data[0] == 0);
+  CHECK(controller.set_room(1, {true, 20, 24}));
   CHECK(controller.set_room(2, {true, 20, 22}));
-  const auto writes = settle(bus, controller);
-  CHECK(writes.size() == 3);
-  CHECK(writes[0].kind == 3 && writes[0].data[0] == 2 && (writes[0].data[1] & 0x80) && writes[0].data[3] == 44);
-  CHECK(writes[1].kind == 5 && writes[1].data[0] == 1 && writes[1].data[4] == 2);
-  CHECK(writes[2].kind == 3 && writes[2].data[0] == 1 && !(writes[2].data[1] & 0x80));
+  set_temperature(bus, 1, 24.2f);
+  set_temperature(bus, 2, 26);
+  settle(bus, controller);
+  // The old reference was left open at shutdown. It still needs a little cooling.
+  CHECK(!bus.session.equipment()->enabled && bus.session.equipment()->reference == 1);
+  controller.set_mode(Mode::AUTO);
+  controller.step(bus.now);
+  const auto open = next_write(bus);
+  CHECK(open.kind == kind::ZONE && open.data[field::ZONE_NUMBER] == 2);
+  CHECK((open.data[field::DAMPER] & field::OPEN) && open.data[field::SETPOINT] == 44);
+  apply(bus, open);
+  controller.step(bus.now);
+  const auto start = next_write(bus);
+  CHECK(start.kind == kind::SYSTEM && start.data[field::POWER] == 1 && start.data[field::REFERENCE] == 2);
 }
 
 static void test_reference_moves_before_its_zone_closes() {
@@ -310,10 +315,13 @@ static void test_reference_moves_before_its_zone_closes() {
   settle(bus, controller);
   CHECK(bus.session.bank().find(5)->data[4] == 1);
   CHECK(controller.set_room(1, {false, 20, 24}));
-  const auto writes = settle(bus, controller);
-  CHECK(writes.size() == 2);
-  CHECK(writes[0].kind == 5 && writes[0].data[4] == 2);
-  CHECK(writes[1].kind == 3 && writes[1].data[0] == 1 && !(writes[1].data[1] & 0x80));
+  controller.step(bus.now);
+  const auto move = next_write(bus);
+  CHECK(move.kind == kind::SYSTEM && move.data[field::REFERENCE] == 2);
+  apply(bus, move);
+  controller.step(bus.now);
+  const auto close = next_write(bus);
+  CHECK(close.kind == kind::ZONE && close.data[field::ZONE_NUMBER] == 1 && !(close.data[field::DAMPER] & field::OPEN));
 }
 
 static void test_last_room_off_stops_the_ac() {
@@ -373,7 +381,8 @@ static void test_changeover_reports_confirmed_direction() {
       controller.set_fan(Fan::LOW);
       for (uint8_t zone = 1; zone <= 3; zone++) {
         CHECK(controller.set_room(zone, {true, 20, 24}));
-        set_temperature(bus, zone, 22);
+        // Include both satisfied rooms and one calling for the new direction.
+        set_temperature(bus, zone, zone == 1 ? (initial == Mode::COOL ? 18 : 26) : 22);
       }
       settle(bus, controller);
       const auto mode = initial == Mode::COOL ? Mode::HEAT : Mode::COOL;
@@ -381,9 +390,10 @@ static void test_changeover_reports_confirmed_direction() {
       controller.step(bus.now);
       auto writes = next_writes(bus);
       CHECK(writes.size() == 4);
-      CHECK(std::count_if(writes.begin(), writes.end(), [](const Record &record) {
-              return record.kind == kind::SYSTEM && record.data[field::POWER] == 1;
-            }) == 1);
+      const int target = mode == Mode::HEAT ? 40 : 48;
+      for (size_t i = 0; i < 3; i++) CHECK(writes[i].kind == kind::ZONE && writes[i].data[field::SETPOINT] == target);
+      CHECK(writes.back().kind == kind::SYSTEM && writes.back().data[field::POWER] == 1 &&
+            writes.back().data[field::AC_SETPOINT] == target);
       if (reverse) std::reverse(writes.begin(), writes.end());
       Mode confirmed = initial;
       for (size_t i = 0; i <= writes.size(); i++) {
@@ -425,28 +435,6 @@ static void test_off_during_changeover_does_not_restart() {
   }
   CHECK(!bus.session.equipment()->enabled);
   CHECK(system_action(bus) == Action::OFF);
-}
-
-static void test_action_follows_mode_readback() {
-  for (const bool heating : {false, true}) {
-    Bus bus;
-    ready(bus, 1);
-    Controller controller(bus.session);
-    controller.set_mode(heating ? Mode::COOL : Mode::HEAT);
-    controller.set_room(1, {true, 20, 24});
-    set_temperature(bus, 1, heating ? 18 : 26);
-    settle(bus, controller);
-    CHECK(system_action(bus) == (heating ? Action::COOLING : Action::HEATING));
-    controller.set_mode(heating ? Mode::HEAT : Mode::COOL);
-    controller.step(bus.now);
-    const auto writes = next_writes(bus);
-    CHECK(writes.size() == 2);
-    apply(bus, writes[0]);
-    CHECK(system_action(bus) == (heating ? Action::COOLING : Action::HEATING));
-    apply(bus, writes[1]);
-    CHECK(system_action(bus) == (heating ? Action::HEATING : Action::COOLING));
-    CHECK(zone_action(bus, controller, 1) == system_action(bus));
-  }
 }
 
 static void test_batch_readback_requires_all_latest_records() {
@@ -685,7 +673,7 @@ static void test_trims_open_dampers_early() {
   CHECK(controller.set_room(2, {true, 20, 24}));
   set_temperature(bus, 1, 25.0f);
   settle(bus, controller);
-  // A room past CALL gets its setpoint a degree past its edge, at most once per hold; the reference never does.
+  // A room falling behind gets its setpoint a degree past its edge, at most once per hold.
   wait(bus, controller, controller.tuning.trim_hold + 1000);
   const auto writes = settle(bus, controller);
   CHECK(writes.size() == 1 && writes[0].kind == 3 && writes[0].data[0] == 2 && writes[0].data[3] == 46);
@@ -698,15 +686,37 @@ static void test_trims_open_dampers_early() {
   wait(bus, controller, 2000);
   settle(bus, controller);
   CHECK(bus.session.bank().find(3, 2)->data[3] == 48);
-  // Heating trims the other way.
-  controller.set_mode(Mode::HEAT);
-  set_temperature(bus, 1, 19.0f);
-  set_temperature(bus, 2, 19.5f);
-  settle(bus, controller);
-  wait(bus, controller, controller.tuning.trim_hold + 1000);
-  settle(bus, controller);
-  CHECK(bus.session.bank().find(5)->data[4] == 1);
-  CHECK(bus.session.bank().find(3, 1)->data[3] == 40 && bus.session.bank().find(3, 2)->data[3] == 42);
+}
+
+static void test_handover_clears_trim_before_selecting_reference() {
+  for (const auto mode : {Mode::COOL, Mode::HEAT}) {
+    const bool cooling = mode == Mode::COOL;
+    Bus bus;
+    ready(bus, 2);
+    Controller controller(bus.session);
+    controller.set_mode(mode);
+    controller.set_fan(Fan::LOW);
+    CHECK(controller.set_room(1, {true, 19, 23}));
+    CHECK(controller.set_room(2, {true, 20, 24}));
+    set_temperature(bus, 1, cooling ? 24 : 18);
+    set_temperature(bus, 2, cooling ? 27 : 17);
+    settle(bus, controller);
+    wait(bus, controller, controller.tuning.trim_hold);
+    settle(bus, controller);
+    CHECK(bus.session.equipment()->reference == 1);
+    CHECK(controller.setpoint(2) == (cooling ? 23 : 21));
+
+    // Inspect the handover itself. A later correction would hide a mismatched target on the wire.
+    set_temperature(bus, 1, cooling ? 23 : 19);
+    controller.step(bus.now);
+    const auto writes = next_writes(bus);
+    const int target = cooling ? 48 : 40;
+    CHECK(writes.size() == 2);
+    CHECK(writes[0].kind == kind::ZONE && writes[0].data[field::ZONE_NUMBER] == 2 &&
+          writes[0].data[field::SETPOINT] == target);
+    CHECK(writes[1].kind == kind::SYSTEM && writes[1].data[field::REFERENCE] == 2 &&
+          writes[1].data[field::AC_SETPOINT] == target);
+  }
 }
 
 static void test_small_rooms_never_run_the_ac() {
@@ -964,6 +974,69 @@ static void set_sensorless(Bus &bus, uint8_t zone) {
   report(bus, state);
 }
 
+static void test_auto_waits_for_a_temperature_room() {
+  for (const bool airflow_only : {false, true}) {
+    Bus bus;
+    ready(bus, 2);
+    set_sensorless(bus, 2);
+    Controller controller(bus.session);
+    controller.set_fan(Fan::LOW);
+    CHECK(controller.set_room(1, {false, 19, 24}));
+    CHECK(controller.set_airflow(2, {airflow_only, 50}));
+    set_temperature(bus, 1, 17);
+    controller.set_mode(Mode::AUTO);
+    settle(bus, controller);
+    CHECK(bus.session.equipment()->enabled == airflow_only);
+    if (airflow_only) CHECK(bus.session.equipment()->mode == Mode::AUTO);
+
+    // The first actual heat request is a start, even if Auto was selected earlier.
+    wait(bus, controller, 60000);
+    CHECK(controller.set_room(1, {true, 19, 24}));
+    settle(bus, controller);
+    CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::HEAT);
+    CHECK(controller.setpoint(1) == 19);
+  }
+}
+
+static void test_auto_hold_starts_with_the_ac_command() {
+  for (const bool start_cooling : {false, true}) {
+    Bus bus;
+    ready(bus, 2);
+    Controller controller(bus.session);
+    controller.set_mode(Mode::AUTO);
+    controller.set_fan(Fan::LOW);
+    CHECK(controller.set_room(1, {true, 19, 24}));
+    CHECK(controller.set_room(2, {false, 19, 24}));
+    set_temperature(bus, 1, 27);
+    settle(bus, controller);
+    // Let the previous cooling hold expire with Auto still selected.
+    CHECK(controller.set_room(1, {false, 19, 24}));
+    settle(bus, controller);
+    wait(bus, controller, controller.tuning.changeover_hold);
+    CHECK(!bus.session.equipment()->enabled);
+
+    set_temperature(bus, 1, 17);
+    set_temperature(bus, 2, 27);
+    CHECK(controller.set_room(2, {true, 19, 24}));
+    controller.step(bus.now);
+    const auto open = next_write(bus);
+    CHECK(open.kind == kind::ZONE && open.data[field::ZONE_NUMBER] == 2);
+    apply(bus, open);
+    if (start_cooling) {
+      settle(bus, controller);
+      CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::COOL);
+    }
+    // Cancelling during opening leaves Auto free to heat. A short vacancy after cooling keeps the hold.
+    CHECK(controller.set_room(2, {false, 19, 24}));
+    settle(bus, controller);
+    wait(bus, controller, 60000);
+    CHECK(controller.set_room(1, {true, 19, 24}));
+    settle(bus, controller);
+    CHECK(bus.session.equipment()->enabled);
+    CHECK(bus.session.equipment()->mode == (start_cooling ? Mode::COOL : Mode::HEAT));
+  }
+}
+
 static void test_airflow_zones_hold_their_position() {
   Bus bus;
   ready(bus, 2);
@@ -1002,6 +1075,36 @@ static void test_airflow_zones_hold_their_position() {
   CHECK(controller.set_airflow(2, {false, 60}));
   settle(bus, controller);
   CHECK(bus.session.bank().find(5)->data[0] == 0);
+}
+
+static void test_airflow_handover_waits_for_an_open_path() {
+  for (const bool to_room : {false, true}) {
+    Bus bus;
+    ready(bus, 2);
+    Controller controller(bus.session);
+    controller.set_mode(Mode::COOL);
+    set_sensorless(bus, 1);
+    if (!to_room) set_sensorless(bus, 2);
+    const auto request_second = [&](bool on) {
+      return to_room ? controller.set_room(2, {on, 20, 24}) : controller.set_airflow(2, {on, 50});
+    };
+    CHECK(controller.set_airflow(1, {true, 100}) && request_second(false));
+    settle(bus, controller);
+    CHECK(bus.session.equipment()->reference == 0 && !bus.session.zone_open(2));
+
+    CHECK(controller.set_airflow(1, {false, 100}) && request_second(true));
+    if (to_room) controller.set_mode(Mode::HEAT);
+    controller.step(bus.now);
+    const auto open = next_write(bus);
+    CHECK(open.kind == kind::ZONE && open.data[field::ZONE_NUMBER] == 2 && (open.data[field::DAMPER] & field::OPEN));
+    // Keep the cooling target until the batch that changes direction.
+    if (to_room) CHECK(open.data[field::SETPOINT] == 48);
+    apply(bus, open);
+    settle(bus, controller);
+    CHECK(!bus.session.zone_open(1) && bus.session.zone_open(2));
+    CHECK(bus.session.equipment()->enabled && bus.session.equipment()->reference == (to_room ? 2 : 0));
+    if (to_room) CHECK(bus.session.equipment()->mode == Mode::HEAT && controller.setpoint(2) == 20);
+  }
 }
 
 static void test_shutdown_preserves_air_paths() {
@@ -1076,23 +1179,21 @@ static void test_constant_zones_hold_up_airflow() {
   Bus bus;
   ready(bus, 2);
   set_sensorless(bus, 2);
-  auto config = *bus.session.bank().find(1);
-  config.data[2] = 1;
-  config.data[3] = 2;
+  auto config = *bus.session.bank().find(kind::CONFIG);
+  config.data[field::CONSTANT_COUNT] = 1;
+  config.data[field::FIRST_CONSTANT] = 2;
   report(bus, config);
   Controller controller(bus.session);
   controller.set_mode(Mode::COOL);
   controller.set_fan(Fan::LOW);
   CHECK(controller.set_room(1, {true, 20, 24}));
   CHECK(controller.set_airflow(2, {false, 100}));
-  // Zone 1 is open at 50 %, half of one constant's 100 %: the constant zone opens to make up the rest.
+  // The constant makes up the rest of the room's reported 50 % opening.
   settle(bus, controller);
-  CHECK(bus.session.bank().find(3, 2)->data[1] == (0x80 | 50));
-  auto state = *bus.session.bank().find(3, 1);
-  state.data[1] = 0x80 | 100;
-  report(bus, state);
+  CHECK(controller.damper(2) == 50);
+  set_damper(bus, 1, 100);
   settle(bus, controller);
-  CHECK(!(bus.session.bank().find(3, 2)->data[1] & 0x80));
+  CHECK(!bus.session.zone_open(2));
 }
 
 static void test_resync_reapplies_rooms() {
@@ -1124,7 +1225,18 @@ static void test_three_constant_zones_fill_the_shortfall() {
   controller.set_mode(Mode::COOL);
   for (uint8_t zone = 1; zone <= 4; zone++) {
     set_sensorless(bus, zone);
-    CHECK(controller.set_airflow(zone, {zone == 1, 5}));
+    CHECK(controller.set_airflow(zone, {zone == 1, 100}));
+  }
+  settle(bus, controller);
+  // Confirm all 3 constants have opened further before reducing the manual damper.
+  CHECK(controller.set_airflow(1, {true, 5}));
+  controller.step(bus.now);
+  const auto fill = next_writes(bus);
+  CHECK(fill.size() == 3);
+  for (const auto &write : fill) {
+    CHECK(write.kind == kind::ZONE && write.data[field::ZONE_NUMBER] != 1);
+    CHECK(write.data[field::DAMPER] == (field::OPEN | 100));
+    apply(bus, write);
   }
   settle(bus, controller);
   CHECK(controller.damper(1) == 5);
@@ -1247,7 +1359,6 @@ void test_controls() {
   test_batch_readback_requires_all_latest_records();
   test_incomplete_batch_resynchronizes();
   test_off_during_changeover_does_not_restart();
-  test_action_follows_mode_readback();
   test_balancing_readback();
   test_write_nack_and_crc_failure();
   test_confirmed_writes();
@@ -1255,7 +1366,7 @@ void test_controls() {
   test_new_command_during_readback();
   test_wrong_readback_and_timeout();
   test_power_follows_rooms_and_unmanaged_zones();
-  test_room_opens_before_it_becomes_reference();
+  test_start_opens_the_room_furthest_from_target();
   test_reference_moves_before_its_zone_closes();
   test_last_room_off_stops_the_ac();
   test_setpoints_follow_mode_and_offset();
@@ -1266,16 +1377,20 @@ void test_controls() {
   test_sensorless_system_keeps_its_single_target();
   test_reference_moves_once_satisfied();
   test_trims_open_dampers_early();
+  test_handover_clears_trim_before_selecting_reference();
   test_small_rooms_never_run_the_ac();
   test_small_rooms_leave_autos_side_alone();
   test_auto_changeover();
   test_auto_weighs_rooms_by_airflow();
   test_auto_starts_on_the_side_rooms_want();
+  test_auto_waits_for_a_temperature_room();
+  test_auto_hold_starts_with_the_ac_command();
   test_auto_fan_follows_airflow();
   test_auto_fan_serves_a_room_behind();
   test_auto_fan_is_capped_by_open_dampers();
   test_small_is_relative_to_the_largest_zone();
   test_airflow_zones_hold_their_position();
+  test_airflow_handover_waits_for_an_open_path();
   test_shutdown_preserves_air_paths();
   test_constant_zones_hold_up_airflow();
   test_resync_reapplies_rooms();
