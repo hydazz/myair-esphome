@@ -76,7 +76,7 @@ Each room gets its own device. Temperature zones have a climate, temperature and
 
 `airflow_weight` is a rough duct-size estimate. Two independent feeds the size of another room's one give `2`; two outlets split from one feed still share it. A 6-inch duct has about half an 8-inch duct's area. The component applies the box's maximum damper setting separately, so leave balancing out of the weight. These estimates guide reference selection and Auto fan; they don't measure airflow or pressure.
 
-### Optional entities
+### Optional Entities
 
 Zone entity keys accept a name, an ESPHome options mapping, or `false` to omit the entity. Use `{}` to enable an optional entity with its default name. For example:
 
@@ -124,7 +124,7 @@ First boot starts with the AC and all configured zones off. Balancing limits and
 
 Cooling, zone control and reference changes are running here. Heating, sensorless zones, constant zones and defrost still need testing with the tablet removed.
 
-### Power feedback
+### Power Feedback
 
 No compressor status flag has been identified on the bus. Without a power meter, the climate action follows the confirmed AC mode. An enabled system can therefore show Cooling while the compressor is idle.
 
@@ -149,7 +149,7 @@ Choose `idle_below` above your standby draw. While enabled, readings below it re
 
 Room actions follow the system action and damper position. In heating or cooling, the box's 5% idle position reports Idle; an open reference room can still show Heating or Cooling after reaching its target. Damper position is a command, not measured heat delivery.
 
-## Temperature sensors
+## Temperature Sensors
 
 <img src="docs/images/temperature-sensor.jpeg" alt="temperature-sensor" width="320">
 
@@ -185,10 +185,6 @@ mise run build
 ```
 
 [tests/firmware.yaml](tests/firmware.yaml) is the build config. Host tests cover the protocol and controller without hardware.
-
-## 📄 License
-
-Licensed under the [Apache License 2.0](LICENSE).
 
 ## 🙏 Acknowledgments
 

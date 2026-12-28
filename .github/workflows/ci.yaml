@@ -41,13 +41,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up mise
+      - name: Setup Mise
         uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         with:
           experimental: true
           install_args: --locked arbitre
 
-      - name: Lint workflows
+      - name: Lint Workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: arbitre --online --shellcheck= --format github
@@ -64,7 +64,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up mise
+      - name: Setup Mise
         uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         with:
           experimental: true
@@ -78,19 +78,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-platformio-
 
-      - name: Install dependencies
+      - name: Install Dependencies
         run: mise run deps
 
-      - name: Check formatting
+      - name: Check Formatting
         run: mise run fmt-check
 
-      - name: Lint component
+      - name: Lint Component
         run: mise run lint
 
-      - name: Run host tests
+      - name: Run Host Tests
         run: mise run test
 
-      - name: Build firmware
+      - name: Build Firmware
         run: mise run build
 
   status:
@@ -103,10 +103,7 @@ jobs:
     timeout-minutes: 15
     permissions: {}
     steps:
-      - name: Any jobs failed?
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
-        run: exit 1
-
-      - name: All jobs passed or skipped?
-        if: ${{ !(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
-        run: echo "All jobs passed or skipped" && echo "${{ toJSON(needs.*.result) }}"
+      - name: Check Results
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"

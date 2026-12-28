@@ -47,7 +47,7 @@ run = [
   "cmake -S tests -B .build -DCMAKE_BUILD_TYPE=Debug",
   "cmake --build .build",
   "ctest --test-dir .build --output-on-failure",
-  "uv run --locked python -m unittest discover -s tests -p 'test_*.py'",
+  'uv run --locked python -m unittest discover -s tests -p "test_*.py"',
 ]
 
 [tasks.build]
