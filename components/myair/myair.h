@@ -71,6 +71,7 @@ class MyAir : public Component, public uart::UARTDevice {
   }
 
  private:
+  void step_();
   void publish_();
   void save_system_();
   void save_targets_();

@@ -767,7 +767,60 @@ static void test_small_rooms_leave_autos_side_alone() {
   set_temperature(bus, 2, 27.0f);
   wait(bus, controller, controller.tuning.changeover_hold + 60000);
   settle(bus, controller);
-  CHECK(bus.session.bank().find(5)->data[1] == 2);
+  CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::HEAT);
+}
+
+static void test_auto_requires_demand_for_a_new_reference() {
+  using Reason = AutoDecision::Reason;
+  Bus bus;
+  ready(bus, 2);
+  Controller controller(bus.session);
+  controller.set_fan(Fan::LOW);
+  CHECK(controller.set_room(1, {true, 19, 22}));
+  CHECK(controller.set_room(2, {true, 19, 24}));
+  set_temperature(bus, 1, 21.5f);
+  set_temperature(bus, 2, 21.8f);
+  set_open(bus, 2, false);
+  settle(bus, controller);
+
+  // Arming Auto in range leaves even the retained reference and closed damper alone.
+  controller.set_mode(Mode::AUTO);
+  const auto waiting = controller.step(bus.now);
+  CHECK(waiting && waiting->reason == Reason::IN_RANGE);
+  CHECK(settle(bus, controller).empty());
+  CHECK(!bus.session.equipment()->enabled);
+  set_temperature(bus, 1, 22.1f);
+  const auto start = controller.step(bus.now);
+  CHECK(start && start->reason == Reason::DEMAND && start->mode == Mode::COOL);
+  CHECK(start->caller == 1 && start->reference == 1);
+  settle(bus, controller);
+  CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::COOL);
+  CHECK(bus.session.equipment()->reference == 1);
+  set_temperature(bus, 1, 22.2f);
+  CHECK(!controller.step(bus.now));
+
+  // The thermostat can finish its own run. A satisfied neighbour cannot inherit it.
+  set_temperature(bus, 1, 21.9f);
+  const auto regulating = controller.step(bus.now);
+  CHECK(regulating && regulating->reason == Reason::REGULATING && regulating->reference == 1);
+  CHECK(settle(bus, controller).empty());
+  // A small call can come from a different room before the reference is due to move.
+  set_temperature(bus, 2, 24.2f);
+  const auto call = controller.step(bus.now);
+  CHECK(call && call->reason == Reason::DEMAND && call->caller == 2 && call->reference == 1);
+  set_temperature(bus, 2, 21.8f);
+  CHECK(controller.set_room(1, {false, 19, 22}));
+  const auto stop = settle(bus, controller);
+  CHECK(stop.size() == 1 && stop.front().kind == kind::SYSTEM && !stop.front().data[field::POWER]);
+  CHECK(bus.session.equipment()->reference == 1 && bus.session.zone_open(1));
+  wait(bus, controller, 5000);
+  CHECK(controller.set_room(1, {true, 19, 22}));
+  CHECK(settle(bus, controller).empty());
+  CHECK(controller.mode() == Mode::AUTO && !bus.session.equipment()->enabled);
+
+  controller.set_mode(Mode::COOL);
+  settle(bus, controller);
+  CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::COOL);
 }
 
 static void test_auto_changeover() {
@@ -791,13 +844,57 @@ static void test_auto_changeover() {
   wait(bus, controller, controller.tuning.changeover_hold + 5000);
   CHECK(!bus.session.writes_pending());
   set_temperature(bus, 1, 24.0f);
+  // Only heat is needed. Leave the equipment off until the hold expires.
+  const auto hold = controller.step(bus.now);
+  CHECK(hold && hold->reason == AutoDecision::Reason::CHANGEOVER && hold->mode == Mode::HEAT);
+  CHECK(hold->caller == 2 && hold->error == 1.5f && hold->remaining_ms == controller.tuning.changeover_hold);
+  settle(bus, controller);
+  CHECK(!bus.session.equipment()->enabled && controller.mode() == Mode::AUTO);
   wait(bus, controller, controller.tuning.changeover_hold - 2000);
   CHECK(!bus.session.writes_pending());
+  CHECK(!controller.step(bus.now + 500));
   wait(bus, controller, 3000);
-  const auto writes = settle(bus, controller);
-  CHECK(writes.size() == 3);
-  CHECK(writes[0].kind == 3 && writes[0].data[3] == 42 && writes[1].kind == 3 && writes[1].data[3] == 42);
-  CHECK(writes[2].kind == 5 && writes[2].data[0] == 1 && writes[2].data[1] == 2 && writes[2].data[4] == 2);
+  settle(bus, controller);
+  CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::HEAT);
+  CHECK(bus.session.equipment()->reference == 2);
+  CHECK(controller.setpoint(1) == 21 && controller.setpoint(2) == 21);
+}
+
+static void test_auto_reversal_after_hold() {
+  for (bool contested : {false, true}) {
+    Bus bus;
+    ready(bus, 2);
+    Controller controller(bus.session);
+    controller.set_mode(Mode::AUTO);
+    controller.set_fan(Fan::LOW);
+    for (uint8_t zone : {1, 2}) CHECK(controller.set_room(zone, {true, 19, 24}));
+    set_temperature(bus, 1, 18);
+    set_temperature(bus, 2, 21);
+    settle(bus, controller);
+    CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::HEAT);
+    set_temperature(bus, 1, contested ? 18.9f : 19.0f);
+    wait(bus, controller, controller.tuning.changeover_hold + 1000);
+    CHECK(!bus.session.writes_pending());
+
+    // A small cooling call is enough on its own. Against weak heating it takes a stronger call.
+    set_temperature(bus, 2, 24.2f);
+    if (contested) {
+      CHECK(settle(bus, controller).empty());
+      set_temperature(bus, 2, 25.0f);
+    }
+    // Confirm the new path on the old targets before changing direction.
+    set_open(bus, 2, false);
+    CHECK(!controller.step(bus.now));
+    const auto open = next_write(bus);
+    CHECK(open.kind == kind::ZONE && open.data[field::ZONE_NUMBER] == 2);
+    CHECK((open.data[field::DAMPER] & field::OPEN) && open.data[field::SETPOINT] == 38);
+    apply(bus, open);
+    for (const auto &write : settle(bus, controller)) {
+      CHECK(write.kind != kind::SYSTEM || write.data[field::POWER] == 1);
+    }
+    CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::COOL);
+    CHECK(bus.session.equipment()->reference == 2);
+  }
 }
 
 static void test_auto_weighs_rooms_by_airflow() {
@@ -989,9 +1086,15 @@ static void test_auto_waits_for_a_temperature_room() {
     CHECK(bus.session.equipment()->enabled == airflow_only);
     if (airflow_only) CHECK(bus.session.equipment()->mode == Mode::AUTO);
 
+    // An airflow zone cannot bypass a temperature room's range.
+    set_temperature(bus, 1, 21);
+    CHECK(controller.set_room(1, {true, 19, 24}));
+    settle(bus, controller);
+    CHECK(!bus.session.equipment()->enabled);
+
     // The first actual heat request is a start, even if Auto was selected earlier.
     wait(bus, controller, 60000);
-    CHECK(controller.set_room(1, {true, 19, 24}));
+    set_temperature(bus, 1, 17);
     settle(bus, controller);
     CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::HEAT);
     CHECK(controller.setpoint(1) == 19);
@@ -1018,7 +1121,7 @@ static void test_auto_hold_starts_with_the_ac_command() {
     set_temperature(bus, 1, 17);
     set_temperature(bus, 2, 27);
     CHECK(controller.set_room(2, {true, 19, 24}));
-    controller.step(bus.now);
+    CHECK(!controller.step(bus.now));
     const auto open = next_write(bus);
     CHECK(open.kind == kind::ZONE && open.data[field::ZONE_NUMBER] == 2);
     apply(bus, open);
@@ -1032,8 +1135,12 @@ static void test_auto_hold_starts_with_the_ac_command() {
     wait(bus, controller, 60000);
     CHECK(controller.set_room(1, {true, 19, 24}));
     settle(bus, controller);
-    CHECK(bus.session.equipment()->enabled);
-    CHECK(bus.session.equipment()->mode == (start_cooling ? Mode::COOL : Mode::HEAT));
+    if (start_cooling) {
+      CHECK(!bus.session.equipment()->enabled);
+      wait(bus, controller, controller.tuning.changeover_hold - 60000);
+      settle(bus, controller);
+    }
+    CHECK(bus.session.equipment()->enabled && bus.session.equipment()->mode == Mode::HEAT);
   }
 }
 
@@ -1380,7 +1487,9 @@ void test_controls() {
   test_handover_clears_trim_before_selecting_reference();
   test_small_rooms_never_run_the_ac();
   test_small_rooms_leave_autos_side_alone();
+  test_auto_requires_demand_for_a_new_reference();
   test_auto_changeover();
+  test_auto_reversal_after_hold();
   test_auto_weighs_rooms_by_airflow();
   test_auto_starts_on_the_side_rooms_want();
   test_auto_waits_for_a_temperature_room();

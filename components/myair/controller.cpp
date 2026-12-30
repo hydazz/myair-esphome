@@ -8,12 +8,10 @@ namespace esphome::myair {
 static constexpr uint8_t MODE_CODES[] = {0, 4, 1, 2, 3, 5};
 // Zone setpoints are whole degrees (a 20.5 °C write reads back as 20 °C).
 static constexpr float SETPOINT_STEP = 1.0f;
-// A room calls on Auto's side once it is this far past its edge, and Auto changes side once a room is this far past
-// its other edge and none has called for changeover_hold (°C).
+// Strong demand renews Auto's hold. When both sides need service, the other side must be
+// at least CHANGEOVER past its edge to take over once the hold expires (°C).
 static constexpr float CALL = 0.5f;
 static constexpr float CHANGEOVER = 1.0f;
-// A room's range is at least this wide, so Auto's changeover points, CHANGEOVER past each edge, sit 4 °C apart and
-// Auto doesn't swing between heating and cooling (°C).
 static constexpr float MIN_RANGE = 2.0f;
 // A room is behind once it is this far past its edge: the reference can move to it, and it earns a trim (°C).
 static constexpr float BEHIND = 0.3f;
@@ -56,13 +54,6 @@ float Controller::temperature(uint8_t zone) const {
   const auto *state = session_.bank().find(kind::ZONE, zone);
   if (!sensor_zone_(zone) || state->data[field::WHOLE_DEGREES] == 0xFF || state->data[field::TENTHS] > 9) return NAN;
   return state->data[field::WHOLE_DEGREES] + state->data[field::TENTHS] / 10.0f + offset(zone);
-}
-
-// How far a room is past the edge the AC works it toward: positive while it needs the AC.
-float Controller::error_(uint8_t zone, Side side) const {
-  const auto &room = *rooms_[zone];
-  const float temperature = this->temperature(zone);
-  return side == Side::COOL ? temperature - room.cool_to : room.heat_to - temperature;
 }
 
 // The zone's airflow at its maximum damper.
@@ -225,62 +216,127 @@ bool Controller::set_damper_limit(uint8_t zone, bool maximum, float value) {
   return session_.queue(change);
 }
 
-// Auto starts on the side with more airflow-weighted demand, so a small cold room doesn't start the house heating
-// while large rooms want cooling. It stays on a side until no room has called on it for changeover_hold and a room
-// wants the other side. Only rooms that carry the AC count: a throttled zone follows the AC through leakage, past its
-// other edge, whatever its own needs.
-Controller::Direction Controller::choose_side_(uint32_t now) const {
-  if (mode_ == Mode::HEAT) return {Side::HEAT, now};
-  if (mode_ != Mode::AUTO) return {Side::COOL, now};
-  float cool = -INFINITY, heat = -INFINITY, cool_vote = 0, heat_vote = 0;
-  for (uint8_t zone = 1; zone <= zone_count_(); zone++) {
-    if (!eligible_(zone)) continue;
-    const float cooling = error_(zone, Side::COOL);
-    const float heating = error_(zone, Side::HEAT);
-    cool = std::max(cool, cooling);
-    heat = std::max(heat, heating);
-    cool_vote += weight_(zone) * std::max(cooling, 0.0f);
-    heat_vote += weight_(zone) * std::max(heating, 0.0f);
+// Rank requested rooms before their dampers open. Only rooms that can carry the AC vote or
+// become the reference. Smaller rooms still use their own error for trim and fan demand.
+Controller::Demand Controller::demand_() const {
+  Demand demand;
+  const auto count = zone_count_();
+  float largest = 0;
+  for (uint8_t zone = 1; zone <= count; zone++) {
+    demand.weight[zone] = weight_(zone);
+    largest = std::max(largest, demand.weight[zone]);
   }
-  if (!auto_direction_) {
-    const auto &system = session_.bank().find(kind::SYSTEM)->data;
-    // Keep the side the AC is already running unless nothing calls on it and a room wants the other.
-    if (system[field::POWER] == 1 && (system[field::MODE] == 1 || system[field::MODE] == 2)) {
-      const bool running_cool = system[field::MODE] == 1;
-      if ((running_cool ? cool : heat) > CALL || (running_cool ? heat : cool) < CHANGEOVER)
-        return {running_cool ? Side::COOL : Side::HEAT, now};
-    }
-    const bool heating = heat_vote > cool_vote || (heat_vote == cool_vote && heat > cool);
-    return {heating ? Side::HEAT : Side::COOL, now};
+  for (uint8_t zone = 1; zone <= count; zone++) {
+    if (!on_(zone)) continue;
+    const float reading = temperature(zone);
+    const float weight = demand.weight[zone];
+    demand.eligible[zone] = std::isfinite(reading) && weight > CARRIES * largest;
+    const auto add = [&](Calls &calls, float error) {
+      calls.error[zone] = error;
+      if (!demand.eligible[zone]) return;
+      calls.vote += weight * std::max(error, 0.0f);
+      if (!calls.best || error > calls.peak() || (error == calls.peak() && weight > demand.weight[calls.best]))
+        calls.best = zone;
+    };
+    add(demand.cool, reading - rooms_[zone]->cool_to);
+    add(demand.heat, rooms_[zone]->heat_to - reading);
   }
-  const bool cooling = auto_direction_->side == Side::COOL;
-  if ((cooling ? cool : heat) > CALL) return {auto_direction_->side, now};
-  if (now - auto_direction_->last_call >= tuning.changeover_hold && (cooling ? heat : cool) >= CHANGEOVER)
-    return {cooling ? Side::HEAT : Side::COOL, now};
-  return *auto_direction_;
+  return demand;
 }
 
-bool Controller::eligible_(uint8_t zone) const {
-  if (!on_(zone) || !std::isfinite(temperature(zone))) return false;
-  float largest = 0;
-  for (uint8_t other = 1; other <= zone_count_(); other++) largest = std::max(largest, weight_(other));
-  return weight_(zone) > CARRIES * largest;
+uint8_t Controller::choose_reference_(uint32_t now, const Calls &calls, uint8_t current) const {
+  if (!current ||
+      (calls.peak() > BEHIND && calls.error[current] <= 0 && now - reference_changed_ >= tuning.reference_hold))
+    return calls.best;
+  return current;
+}
+
+Controller::Plan Controller::plan_(uint32_t now, const Demand &demand) const {
+  using Reason = AutoDecision::Reason;
+  const auto equipment = session_.equipment().value_or(EquipmentState{});
+  const auto running = equipment.enabled ? equipment.mode.value_or(Mode::OFF) : Mode::OFF;
+  Side side = mode_ == Mode::HEAT ? Side::HEAT : Side::COOL;
+  uint32_t remaining = 0;
+  if (mode_ == Mode::AUTO) {
+    if (!auto_direction_ && running != Mode::COOL && running != Mode::HEAT) {
+      side = demand.preferred();
+    } else {
+      // An already enabled thermostat supplies the initial direction, without inventing a hold.
+      side = auto_direction_ ? auto_direction_->side : (running == Mode::HEAT ? Side::HEAT : Side::COOL);
+      const Side opposite = side == Side::HEAT ? Side::COOL : Side::HEAT;
+      const float same = demand.for_side(side).peak();
+      const float other = demand.for_side(opposite).peak();
+      const auto elapsed = auto_direction_ ? now - auto_direction_->last_call : tuning.changeover_hold;
+      if (same <= 0 && other > 0) {
+        // Only the opposite side needs service. Wait with the AC off or reverse directly.
+        if (elapsed < tuning.changeover_hold)
+          remaining = tuning.changeover_hold - elapsed;
+        else
+          side = opposite;
+      } else if (elapsed >= tuning.changeover_hold && same <= CALL && other >= CHANGEOVER) {
+        // When both sides call, retain the stronger changeover threshold and the startup vote.
+        side = auto_direction_ ? opposite : demand.preferred();
+      }
+    }
+  }
+
+  const Mode mode = side == Side::HEAT ? Mode::HEAT : Mode::COOL;
+  const auto &calls = demand.for_side(side);
+  const auto old = equipment.reference;
+  const bool keep = equipment.enabled && (mode_ != Mode::AUTO || running == mode) && old <= 10 &&
+                    demand.eligible[old] && session_.zone_open(old);
+  const uint8_t reference = choose_reference_(now, calls, keep ? old : 0);
+  const uint8_t path = reference ? reference : airflow_path_();
+  Plan plan{side, reference, mode_, path, {}};
+  if (mode_ != Mode::AUTO) return plan;
+
+  if (!reference) {
+    // A requested airflow zone can use the unit thermostat only in the absence of an eligible room.
+    plan.decision = path ? AutoDecision{Reason::AIRFLOW, Mode::AUTO} : AutoDecision{Reason::NO_ROOM};
+  } else if (remaining) {
+    const auto &other = side == Side::HEAT ? demand.cool : demand.heat;
+    const auto requested = side == Side::HEAT ? Mode::COOL : Mode::HEAT;
+    plan.mode = Mode::OFF;
+    plan.decision = AutoDecision{Reason::CHANGEOVER, requested, 0, other.best, other.peak(), remaining};
+  } else if (calls.peak() > 0) {
+    const auto caller = calls.error[reference] > 0 ? reference : calls.best;
+    plan.mode = mode;
+    plan.decision = AutoDecision{Reason::DEMAND, mode, reference, caller, calls.error[caller]};
+  } else if (keep) {
+    // An enabled thermostat can finish regulating. A new reference needs demand.
+    plan.mode = mode;
+    plan.decision = AutoDecision{Reason::REGULATING, mode, reference};
+  } else {
+    plan.mode = Mode::OFF;
+    plan.decision = AutoDecision{Reason::IN_RANGE};
+  }
+  return plan;
+}
+
+std::optional<AutoDecision> Controller::report_(const std::optional<AutoDecision> &decision) {
+  // Neither sensor jitter nor the countdown is a new decision.
+  if (!decision ||
+      (last_decision_ && last_decision_->reason == decision->reason && last_decision_->mode == decision->mode &&
+       last_decision_->reference == decision->reference && last_decision_->caller == decision->caller))
+    return {};
+  last_decision_ = decision;
+  return decision;
 }
 
 // The control box's damper loop is proportional: a room with more load than its share of air settles past its edge, its
 // damper part open. An open zone other than the reference whose room is past BEHIND gets a trim, its zone setpoint a
 // step past its room's edge, and loses it once its room is TRIM_RELEASE back inside, each at most once per trim_hold.
 // Its damper then opens before the room drifts.
-void Controller::trim_(uint32_t now, Side side, uint8_t reference) {
+void Controller::trim_(uint32_t now, Side side, uint8_t reference, const Calls &calls) {
   const bool conditioning = mode_ == Mode::AUTO || mode_ == Mode::COOL || mode_ == Mode::HEAT;
-  if (side != trim_side_) {
+  if (trim_side_ != side) {
     trim_side_ = side;
     trims_.fill(0);
     trim_changed_.fill(now);
   }
   for (uint8_t zone = 1; zone <= zone_count_(); zone++) {
     const float error =
-        conditioning && zone != reference && on_(zone) && session_.zone_open(zone) ? error_(zone, side) : NAN;
+        conditioning && zone != reference && on_(zone) && session_.zone_open(zone) ? calls.error[zone] : NAN;
     if (std::isnan(error)) {
       trims_[zone] = 0;
       trim_changed_[zone] = now;
@@ -296,28 +352,6 @@ void Controller::trim_(uint32_t now, Side side, uint8_t reference) {
     }
     trim_changed_[zone] = now;
   }
-}
-
-// Rank requested rooms, including those still opening. The box retains its reference during shutdown, but only
-// a running AC needs to keep it until the room is satisfied and the hold has elapsed.
-uint8_t Controller::choose_reference_(uint32_t now, Side side) const {
-  uint8_t best = 0;
-  float highest = -INFINITY;
-  for (uint8_t zone = 1; zone <= zone_count_(); zone++) {
-    if (!eligible_(zone)) continue;
-    const float error = error_(zone, side);
-    if (best == 0 || error > highest || (error == highest && weight_(zone) > weight_(best))) {
-      best = zone;
-      highest = error;
-    }
-  }
-  const auto &system = session_.bank().find(kind::SYSTEM)->data;
-  const uint8_t current = system[field::REFERENCE];
-  if (system[field::POWER] == 0 || !session_.zone_open(current) || !eligible_(current)) return best;
-  if (best != current && highest > BEHIND && error_(current, side) <= 0 &&
-      now - reference_changed_ >= tuning.reference_hold)
-    return best;
-  return current;
 }
 
 bool Controller::constant_(uint8_t zone) const {
@@ -363,21 +397,23 @@ uint8_t Controller::airflow_path_() const {
 // it is past its edge up to FAN_REACH, and each open airflow zone's share at its position. The control box opens a
 // damper fully at 1 °C past; beyond that only more air helps, so the candidate furthest past its edge also steps the
 // fan up on its own. It moves one speed at a time, except that it drops at once to what the open dampers can take.
-uint8_t Controller::choose_fan_(uint32_t now, Side side) const {
+uint8_t Controller::choose_fan_(uint32_t now, Side side, const Demand &demand) const {
   if (fan_ != Fan::AUTO) return static_cast<uint8_t>(fan_);
   const auto &system = session_.bank().find(kind::SYSTEM)->data;
   const bool running = system[field::POWER] == 1 && system[field::FAN] >= 1 && system[field::FAN] <= 3;
   const uint8_t current = running ? system[field::FAN] : 1;
+  const auto &calls = demand.for_side(side);
   float asked = 0, capacity = 0, open = 0;
   for (uint8_t zone = 1; zone <= zone_count_(); zone++) {
-    capacity += weight_(zone);
+    capacity += demand.weight[zone];
     // The dampers as this batch leaves them: its zone writes are queued before the fan is chosen.
     const auto state = session_.desired(kind::ZONE, zone);
     if (state && (state->data[field::DAMPER] & field::OPEN))
-      open += weight_(zone) * (state->data[field::DAMPER] & field::POSITION) / 100.0f;
+      open += demand.weight[zone] * (state->data[field::DAMPER] & field::POSITION) / 100.0f;
     if (on_(zone) && session_.zone_open(zone) && sensor_zone_(zone))
-      asked += weight_(zone) * std::clamp(or_lowest(error_(zone, side)), 0.0f, FAN_REACH);
-    if (airflow_on_(zone) && session_.zone_open(zone)) asked += weight_(zone) * airflows_[zone]->position / 100.0f;
+      asked += demand.weight[zone] * std::clamp(or_lowest(calls.error[zone]), 0.0f, FAN_REACH);
+    if (airflow_on_(zone) && session_.zone_open(zone))
+      asked += demand.weight[zone] * airflows_[zone]->position / 100.0f;
   }
   uint8_t fan = 1;
   if ((mode_ == Mode::AUTO || mode_ == Mode::COOL || mode_ == Mode::HEAT) && capacity > 0) {
@@ -385,7 +421,7 @@ uint8_t Controller::choose_fan_(uint32_t now, Side side) const {
     // A candidate with its damper full gets more air only from more fan.
     float furthest = -INFINITY;
     for (uint8_t zone = 1; zone <= zone_count_(); zone++) {
-      if (session_.zone_open(zone) && eligible_(zone)) furthest = std::max(furthest, error_(zone, side));
+      if (session_.zone_open(zone) && demand.eligible[zone]) furthest = std::max(furthest, calls.error[zone]);
     }
     if (share >= FAN_HIGH + (current == 3 ? -FAN_MARGIN : FAN_MARGIN) ||
         furthest >= FAN_HIGH_PAST + (current == 3 ? -FAN_PAST_MARGIN : FAN_PAST_MARGIN))
@@ -463,28 +499,31 @@ bool Controller::queue_zones_(uint8_t path, Side side, uint8_t mode) {
   return true;
 }
 
-void Controller::step(uint32_t now) {
+std::optional<AutoDecision> Controller::step(uint32_t now) {
   if (generation_ != session_.generation()) {
     generation_ = session_.generation();
     observed_ = false;
+    last_decision_.reset();
   }
-  if (mode_ != Mode::AUTO) auto_direction_.reset();
-  if (!session_.ready()) return;
+  if (mode_ != Mode::AUTO) {
+    auto_direction_.reset();
+    last_decision_.reset();
+  }
+  if (!session_.ready()) return {};
   observe_(now);
   // Each batch is planned from confirmed state, so a zone opens before it becomes the reference and the reference
   // moves before its zone closes.
-  if (session_.writes_pending()) return;
+  if (session_.writes_pending()) return {};
 
   const auto &system = session_.bank().find(kind::SYSTEM)->data;
-  const auto direction = choose_side_(now);
-  const Side side = direction.side;
-  const uint8_t reference = choose_reference_(now, side);
-  // Restore the incoming room's own target in the same batch, before selecting it.
-  trim_(now, side, reference);
-
-  // Without a reference only an airflow zone can run the AC, on its own thermostat.
-  const uint8_t path = reference != 0 ? reference : airflow_path_();
-  if (mode_ == Mode::OFF || path == 0) {
+  if (!system[field::POWER] && auto_direction_ && now - auto_direction_->last_call >= tuning.changeover_hold)
+    auto_direction_.reset();
+  const auto demand = demand_();
+  const auto plan = plan_(now, demand);
+  const auto &calls = demand.for_side(plan.side);
+  // Preserve trim timing even during a pause and clear the incoming reference's trim before selection.
+  trim_(now, plan.side, plan.reference, calls);
+  if (plan.mode == Mode::OFF || !plan.path) {
     if (system[field::POWER] != 0) {
       Change stop{kind::SYSTEM};
       stop.set(field::POWER, 0);
@@ -492,26 +531,28 @@ void Controller::step(uint32_t now) {
     }
     // Power-off readback is not fan-stop feedback. Leave the reference and damper commands alone during shutdown
     // and while off; room requests are applied when starting again.
-    return;
+    return report_(plan.decision);
   }
-  uint8_t mode = MODE_CODES[static_cast<uint8_t>(mode_)];
-  if (mode_ == Mode::AUTO && reference != 0) mode = side == Side::COOL ? 1 : 2;
-  if (!queue_zones_(path, side, mode)) return;
+  const uint8_t mode = MODE_CODES[static_cast<uint8_t>(plan.mode)];
+  if (!queue_zones_(plan.path, plan.side, mode)) return {};
 
   // Opening a room is provisional. Only a room-driven Auto command starts or renews the hold.
-  if (mode_ == Mode::AUTO && reference != 0) auto_direction_ = direction;
+  if (mode_ == Mode::AUTO && plan.reference &&
+      (!auto_direction_ || plan.side != auto_direction_->side || calls.peak() > CALL))
+    auto_direction_ = Direction{plan.side, now};
   Change change{kind::SYSTEM};
   change.set(field::POWER, 1);
   change.set(field::MODE, mode);
-  change.set(field::FAN, choose_fan_(now, side));
+  change.set(field::FAN, choose_fan_(now, plan.side, demand));
   if (mode_ != Mode::FAN) {
     // ACs regulating on return air need the same calibrated target as the reference.
-    const uint8_t target = reference ? session_.desired(kind::ZONE, reference)->data[field::SETPOINT]
-                                     : static_cast<uint8_t>(ac_setpoint_ * 2);
+    const uint8_t target = plan.reference ? session_.desired(kind::ZONE, plan.reference)->data[field::SETPOINT]
+                                          : static_cast<uint8_t>(ac_setpoint_ * 2);
     change.set(field::AC_SETPOINT, target);
   }
-  change.set(field::REFERENCE, reference);
+  change.set(field::REFERENCE, plan.reference);
   session_.queue(change);
+  return report_(plan.decision);
 }
 
 }  // namespace esphome::myair

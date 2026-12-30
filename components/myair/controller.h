@@ -18,12 +18,25 @@ struct Tuning {
   uint32_t fan_hold{600000};
 };
 
+// An Auto decision describes intent. Equipment activity still comes from confirmed state.
+struct AutoDecision {
+  enum class Reason : uint8_t { NO_ROOM, IN_RANGE, CHANGEOVER, AIRFLOW, DEMAND, REGULATING };
+  Reason reason;
+  // During changeover this is the requested direction. The AC stays off until the hold expires.
+  Mode mode{Mode::OFF};
+  uint8_t reference{};
+  uint8_t caller{};
+  float error{};
+  uint32_t remaining_ms{};
+};
+
 // Drives the control box toward the requested mode, fan, rooms and airflow zones. Zones with neither are left alone.
 class Controller {
  public:
   explicit Controller(Session &session) : session_(session) {}
   Tuning tuning;
-  void step(uint32_t now);
+  // Only report a change in Auto's decision, never a provisional damper opening.
+  std::optional<AutoDecision> step(uint32_t now);
   void set_mode(Mode mode) { mode_ = mode; }
   Mode mode() const { return mode_; }
   void set_fan(Fan fan) { fan_ = fan; }
@@ -63,6 +76,29 @@ class Controller {
     Side side;
     uint32_t last_call;
   };
+  struct Calls {
+    std::array<float, 11> error{};
+    uint8_t best{};
+    float vote{};
+    float peak() const { return error[best]; }
+  };
+  struct Demand {
+    Calls cool, heat;
+    std::array<float, 11> weight{};
+    std::array<bool, 11> eligible{};
+    const Calls &for_side(Side side) const { return side == Side::HEAT ? heat : cool; }
+    Side preferred() const {
+      const bool heating = heat.vote > cool.vote || (heat.vote == cool.vote && heat.peak() > cool.peak());
+      return heating ? Side::HEAT : Side::COOL;
+    }
+  };
+  struct Plan {
+    Side side;
+    uint8_t reference;
+    Mode mode;
+    uint8_t path;
+    std::optional<AutoDecision> decision;
+  };
   uint8_t zone_count_() const;
   bool sensor_zone_(uint8_t zone) const;
   bool on_(uint8_t zone) const { return zone <= 10 && rooms_[zone] && rooms_[zone]->on; }
@@ -70,14 +106,13 @@ class Controller {
   bool constant_(uint8_t zone) const;
   uint8_t constant_minimum_() const;
   uint8_t airflow_path_() const;
-  float error_(uint8_t zone, Side side) const;
   float weight_(uint8_t zone) const;
-  // A room can influence Auto and be selected as the next reference before the box confirms it open.
-  bool eligible_(uint8_t zone) const;
-  Direction choose_side_(uint32_t now) const;
-  void trim_(uint32_t now, Side side, uint8_t reference);
-  uint8_t choose_reference_(uint32_t now, Side side) const;
-  uint8_t choose_fan_(uint32_t now, Side side) const;
+  Demand demand_() const;
+  Plan plan_(uint32_t now, const Demand &demand) const;
+  std::optional<AutoDecision> report_(const std::optional<AutoDecision> &decision);
+  uint8_t choose_reference_(uint32_t now, const Calls &calls, uint8_t current) const;
+  void trim_(uint32_t now, Side side, uint8_t reference, const Calls &calls);
+  uint8_t choose_fan_(uint32_t now, Side side, const Demand &demand) const;
   bool queue_zones_(uint8_t path, Side side, uint8_t mode);
   void observe_(uint32_t now);
 
@@ -90,6 +125,7 @@ class Controller {
   std::array<float, 11> offsets_{};
   std::array<float, 11> airflow_weights_{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
   std::optional<Direction> auto_direction_;
+  std::optional<AutoDecision> last_decision_;
   // How far each open zone's setpoint in the control box sits past its room's edge, toward more conditioning (°C).
   std::array<float, 11> trims_{};
   std::array<uint32_t, 11> trim_changed_{};

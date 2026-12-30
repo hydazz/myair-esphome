@@ -108,13 +108,19 @@ Hiding an entity leaves the zone under control. The main climate can also be cus
 
 ## Control
 
-The main climate sets mode and fan speed. Each room has a heat-to/cool-to range, in whole degrees with at least 2 °C between them. Main target changes apply to every temperature room, including rooms that are off. You can then adjust rooms individually. Changing mode preserves those ranges.
+The main climate sets mode and fan speed. You or your automations choose which rooms to request. Each room has a heat-to/cool-to range, in whole degrees with at least 2 °C between them. Main target changes apply to every temperature room, including rooms that are off. You can then adjust rooms individually. Changing mode preserves those ranges.
 
 The **reference zone** controls the AC and its damper stays at its maximum. At startup the ESP picks the eligible room furthest past its target, even if the previous reference stayed open at shutdown. Once the reference is satisfied, another room more than 0.3 °C past its target can take over, with 10 minutes between moves. Turning the reference room off bypasses that wait.
 
 Other rooms use the box's proportional damper loop. The ESP can temporarily trim their setpoints by 1 °C to help rooms falling behind. When a room takes over, the ESP restores its calibrated target in the same batch that selects it as the reference. The AC gets that same target. The room's saved range never changes during regulation.
 
-In **Auto**, the ESP weighs room demand by estimated airflow to choose a starting direction. The changeover hold starts when the ESP commands heating or cooling for an eligible room. Switching direction needs 15 minutes without a call on the current side and a room at least 1 °C past its opposite target. **Auto fan** follows demand and estimated open airflow, stepping up at most every 10 minutes and down every 20. It drops sooner if too few dampers are open. Manually selected fan speeds stay put.
+In **Auto**, the ESP weighs room demand by estimated airflow to choose a starting direction. An eligible room can start the AC or replace a lost reference only when it needs heating or cooling. Once all eligible rooms are in range, the unit can finish regulating with its current reference. Losing that reference without a new call turns the AC off while Auto stays selected.
+
+The 15-minute changeover hold starts when Auto commands heating or cooling for a room. An eligible room more than 0.5 °C past its target in that direction renews the hold. If only the opposite direction is needed, Auto requests Off for the rest of the hold. Once it expires, even a small call can reverse direction. If both directions are needed, switching also requires an eligible room at least 1 °C past its opposite target.
+
+The ESPHome log records changes in Auto's decision, including the calling room, reference or remaining hold where applicable. Equipment feedback reports what the unit actually does.
+
+**Auto fan** follows demand and estimated open airflow, stepping up at most every 10 minutes and down every 20. It drops sooner if too few dampers are open. Manually selected fan speeds stay put.
 
 Heavily throttled rooms, at or below 15% of the largest zone's estimated airflow, can't become the reference or run the AC alone. They get air while another zone runs it. Installer-designated constant zones make up shortfalls in total damper opening. The ESP waits for the box to confirm the replacement air path and required constant zones before closing the old path. Damper commands only estimate airflow. See [controller.cpp](components/myair/controller.cpp) for the thresholds.
 

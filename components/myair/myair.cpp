@@ -192,8 +192,38 @@ const char *MyAir::zone_name(uint8_t number) const {
   return nullptr;
 }
 
+void MyAir::step_() {
+  const auto decision = controller_.step(millis());
+  if (!decision) return;
+  using Reason = AutoDecision::Reason;
+  [[maybe_unused]] const char *mode = decision->mode == Mode::HEAT ? "Heat" : "Cool";
+  switch (decision->reason) {
+    case Reason::NO_ROOM:
+      ESP_LOGI(TAG, "Auto waiting, no eligible room or airflow zone");
+      break;
+    case Reason::IN_RANGE:
+      ESP_LOGI(TAG, "Auto waiting, all eligible rooms in range");
+      break;
+    case Reason::CHANGEOVER:
+      ESP_LOGI(TAG, "Auto waiting for %s, %s %.1f °C past target, %u s left on hold", mode, zone_name(decision->caller),
+               decision->error, static_cast<unsigned>((decision->remaining_ms + 999) / 1000));
+      break;
+    case Reason::AIRFLOW:
+      ESP_LOGI(TAG, "Auto using the unit thermostat for airflow zones");
+      break;
+    case Reason::DEMAND:
+      ESP_LOGI(TAG, "Auto %s, %s %.1f °C past target, reference %s", mode, zone_name(decision->caller), decision->error,
+               zone_name(decision->reference));
+      break;
+    case Reason::REGULATING:
+      ESP_LOGI(TAG, "Auto %s, all eligible rooms in range, retaining reference %s", mode,
+               zone_name(decision->reference));
+      break;
+  }
+}
+
 void MyAir::refresh() {
-  controller_.step(millis());
+  step_();
   publish_();
 }
 
@@ -207,7 +237,7 @@ void MyAir::loop() {
       write_str(reply.c_str());
     }
   }
-  controller_.step(millis());
+  step_();
   if (revision_ != session_.revision()) {
     revision_ = session_.revision();
     publish_();
