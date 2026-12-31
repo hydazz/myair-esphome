@@ -18,29 +18,28 @@ abstract class CompileESPHome @Inject constructor(private val exec: ExecOperatio
 
     @TaskAction
     fun compile() {
-        val toolchain = ndk.get().dir("toolchains/llvm/prebuilt").asFile
-            .listFiles().orEmpty().single { it.isDirectory }
+        val bin = ndk.get().dir("toolchains/llvm/prebuilt").asFile
+            .listFiles().orEmpty().single { it.isDirectory }.resolve("bin")
         val target = "aarch64-linux-android${minSdk.get()}"
         val firmware = config.get().asFile
         val root = source.get().asFile
         val data = dataDir.get().asFile
         val flags = "--target=$target -Os -fPIC \"-fmacro-prefix-map=$root=.\""
 
-        // ESPHome's host toolchain uses CXX for both compilation and linking.
+        // uv builds Python extensions for the host. Only ESPHome should use the NDK.
         exec.exec {
             workingDir(root)
-            environment("PATH", "$toolchain/bin:${System.getenv("PATH")}")
-            environment("CC", "clang $flags")
-            environment(
-                "CXX",
-                "clang++ $flags -shared -static-libstdc++ -Qunused-arguments " +
-                    "-Wl,-z,defs,-soname,libesphome.so"
-            )
             environment.remove("ANDROID_KEYSTORE_PATH")
             environment.remove("ANDROID_KEYSTORE_PASSWORD")
-            environment("AR", "llvm-ar")
-            environment("ESPHOME_DATA_DIR", data)
-            commandLine("uv", "run", "--locked", "esphome", "compile", firmware.absolutePath)
+            commandLine(
+                "uv", "run", "--locked", "env",
+                "CC=\"$bin/clang\" $flags",
+                "CXX=\"$bin/clang++\" $flags -shared -static-libstdc++ -Qunused-arguments " +
+                    "-Wl,-z,defs,-soname,libesphome.so",
+                "AR=\"$bin/llvm-ar\"",
+                "ESPHOME_DATA_DIR=$data",
+                "esphome", "compile", firmware.absolutePath
+            )
         }
         val build = JsonSlurper().parse(data.resolve("storage/${firmware.name}.json")) as Map<*, *>
         File(build["firmware_bin_path"] as String)
