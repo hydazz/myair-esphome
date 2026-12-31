@@ -10,6 +10,8 @@ The [ESPHome controller](../README.md) runs as a background service on the origi
 
 ## Build
 
+Build the APK from this directory in a clone of the repository. [tablet.yaml](tablet.yaml) uses the local component by default. Its `source` can also be `github://hydazz/myair-esphome@main`.
+
 Install the toolchain if you accept [Google's SDK terms](https://developer.android.com/studio/terms).
 
 ```sh

@@ -31,22 +31,34 @@ The ATOMS3 Lite uses an A131 Atomic RS485 base with automatic transmit enable. O
 
 Check for 24 V between pins 5 and 4 before connecting the A131. It powers the Atom.
 
-### Build and Flash
+### Configuration
 
-```sh
-mise install
-cp example.yaml myair.yaml
+Add `myair` as an [external component](https://esphome.io/components/external_components/) in your ESPHome device YAML. These UART pins are for the ATOMS3 Lite and A131.
+
+```yaml
+external_components:
+  - source: github://hydazz/myair-esphome@main
+    components: [myair]
+
+uart:
+  id: cb_uart
+  tx_pin: GPIO6
+  rx_pin: GPIO5
+  baud_rate: 57600
+  rx_buffer_size: 2048
+
+myair:
+  uart_id: cb_uart
+  zones:
+    - zone: 1
+      name: Living Room
+      sensor_uid: "01186E"
+    - zone: 9
+      name: Garage
+      sensor: false
 ```
 
-Edit the [zones](#zones) in `myair.yaml`. Set `wifi_ssid`, `wifi_password` and [`api_key`](https://esphome.io/components/api/#configuration-variables) in `secrets.yaml`.
-
-```sh
-mise exec -- uv run --locked esphome run myair.yaml
-```
-
-Use USB for the first flash. Add `myair` to Home Assistant's ESPHome integration with `api_key`.
-
-For an existing ESPHome project, copy the `external_components`, `uart` and `myair` blocks from the [ATOMS3 Lite example](example.yaml). Set `source: github://hydazz/myair-esphome@main` to load the component from GitHub.
+The full [ATOMS3 Lite example](example.yaml) uses the local component for testing changes in this checkout.
 
 ## Zones
 

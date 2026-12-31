@@ -13,4 +13,3 @@ build/
 # ESPHome
 /.esphome/
 /secrets.yaml
-/myair.yaml
