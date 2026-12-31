@@ -42,9 +42,8 @@ jobs:
           persist-credentials: false
 
       - name: Setup Mise
-        uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
-          experimental: true
           install_args: --locked arbitre
 
       - name: Lint Workflows
@@ -65,9 +64,8 @@ jobs:
           persist-credentials: false
 
       - name: Setup Mise
-        uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
-          experimental: true
           install_args: --locked python uv ruff cmake github:oxc-project/oxc arbitre
 
       - name: Cache PlatformIO
@@ -93,10 +91,36 @@ jobs:
       - name: Build Firmware
         run: mise run build
 
+  android:
+    name: Android
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Mise
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        env:
+          ANDROID_SDK_ACCEPT_LICENSES: "1"
+        with:
+          working_directory: android
+          cache: false
+          install_args: --locked python uv java gradle android-sdk
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          echo 'api_key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=' > secrets.yaml
+          mise run build example.yaml myair.apk
+
   status:
     if: ${{ !cancelled() }}
     name: Build Success
     needs:
+      - android
       - component
       - workflow-lint
     runs-on: ubuntu-26.04

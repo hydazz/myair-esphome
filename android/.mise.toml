@@ -1,0 +1,22 @@
+[tools]
+java = "temurin-21.0.13.1+2.0.LTS"
+gradle = "9.9.4"
+
+[tools.android-sdk]
+version = "24.0"
+packages = [
+  "platform-tools",
+  "platforms;android-36",
+  "build-tools;36.0.0",
+  "ndk;30.0.16248370",
+]
+
+[tasks.build]
+usage = '''
+arg "<config>"
+arg "<apk>"
+'''
+run = [
+  'gradle --no-daemon assembleRelease -Pconfig="$usage_config"',
+  'cp build/outputs/apk/release/myair-release.apk "$usage_apk"',
+]

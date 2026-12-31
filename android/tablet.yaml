@@ -1,0 +1,29 @@
+---
+esphome:
+  includes: [puck.h]
+
+logger:
+
+api:
+  port: 6054
+  reboot_timeout: 0s
+
+sensor:
+  - platform: template
+    id: wifi_signal_db
+    name: WiFi Signal dB
+    device_class: signal_strength
+    state_class: measurement
+    entity_category: diagnostic
+    unit_of_measurement: dBm
+    accuracy_decimals: 0
+    update_interval: never
+
+external_components:
+  - source: ../components
+    components: [myair]
+
+virtual_uart:
+  id: cb_uart
+  baud_rate: 57600
+  rx_buffer_size: 2048

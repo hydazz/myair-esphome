@@ -1,11 +1,16 @@
 .DS_Store
-/.mise/config.local.toml
-/.mise/mise.local.lock
+.mise.local.toml
+mise.local.lock
 
 # Python
-/.venv/
+.venv/
 __pycache__/
-/.ruff_cache/
+.ruff_cache/
 
-# Host tests
-/.build/
+# Build
+build/
+
+# ESPHome
+/.esphome/
+/secrets.yaml
+/myair.yaml

@@ -1,0 +1,3 @@
+<resources>
+  <usb-accessory manufacturer="FTDI" model="FTDIUARTDemo" />
+</resources>

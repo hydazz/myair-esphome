@@ -1,23 +1,26 @@
 # myair-esphome
 
-ESPHome component for replacing an Advantage Air MyAir tablet with an ESP32.
+Opinionated ESPHome replacement controller for Advantage Air MyAir5 systems.
 
-## Why
+The [component](components/myair) talks to the CB10 over RS-485 and exposes each zone to Home Assistant through the ESPHome API. Its [control policy](#control) replaces MyZone, MyAuto and MyTemp. The CB10 still drives the dampers and controls the AC hardware.
 
-The MyPlace app sucks. The [Advantage Air integration](https://www.home-assistant.io/integrations/advantage_air/) polls the tablet, so changing a zone or mode could take up to 15 seconds to show up without optimistic updates. Annoying, and replacing the tablet with an ESP32 seemed fun.
+## Controllers
 
-ESPHome gives me declarative controls and pushes state updates as they arrive from the control box. The ESP runs the room controls; the box still handles the dampers and talks to the AC.
+Connect the CB10's RS-485 pair to **1 controller at a time**.
 
-## 🔌 Hardware
+| Controller                          | CB10 touchscreen cable                                                   | Updates                     |
+| ----------------------------------- | ------------------------------------------------------------------------ | --------------------------- |
+| [ESP32](#esp32)                     | Power and data to the A131 base, optional power-only split to the tablet | ESPHome OTA                 |
+| [Android tablet](android/README.md) | Full cable to the factory USB puck                                       | Rebuild and install the APK |
 
-An ESP32 with a hardware UART and a 3.3 V RS-485 transceiver. I'm using an ATOMS3 Lite with an A131 Atomic RS485 base, connected to the CB10's touchscreen port. The A131 handles transmit enable in hardware.
+## ESP32
+
+The ATOMS3 Lite uses an A131 Atomic RS485 base with automatic transmit enable. Other boards need a hardware UART and a 3.3 V RS-485 transceiver.
 
 <p>
-  <img src="docs/images/cb10.jpeg" alt="cb10" height="320">
-  <img src="docs/images/rs485.jpeg" alt="rs485" height="320">
+  <img src="docs/images/cb10.jpeg" alt="CB10 touchscreen port" height="320">
+  <img src="docs/images/rs485.jpeg" alt="ATOMS3 Lite and A131 wiring" height="320">
 </p>
-
-The touchscreen connection uses RS-485 at 57600 baud, 8N1:
 
 | RJ45 pin | A131 |
 | -------- | ---- |
@@ -26,59 +29,50 @@ The touchscreen connection uses RS-485 at 57600 baud, 8N1:
 | 4        | GND  |
 | 5        | 24 V |
 
-Pin 5 powers the Atom through the A131. Verify 24 V between pins 5 and 4 before connecting it.
+Check for 24 V between pins 5 and 4 before connecting the A131. It powers the Atom.
 
-Only one controller can drive the bus.
+### Build and Flash
 
-## ⚙️ Configuration
-
-Example configuration for the ATOMS3 Lite and A131:
-
-```yaml
-external_components:
-  - source: github://hydazz/myair-esphome@main
-    components: [myair]
-
-uart:
-  id: cb_uart
-  tx_pin: GPIO6
-  rx_pin: GPIO5
-  baud_rate: 57600
-  rx_buffer_size: 2048
-
-myair:
-  uart_id: cb_uart
-  zones:
-    - zone: 1
-      name: Living Room
-      sensor_uid: "01186E"
-      airflow_weight: 2
-
-    - zone: 7
-      name: Office
-
-    - zone: 9
-      name: Garage
-      sensor: false
+```sh
+mise install
+cp example.yaml myair.yaml
 ```
 
-| Key              | Default  | Use                                                         |
+Edit the [zones](#zones) in `myair.yaml`. Set `wifi_ssid`, `wifi_password` and [`api_key`](https://esphome.io/components/api/#configuration-variables) in `secrets.yaml`.
+
+```sh
+mise exec -- uv run --locked esphome run myair.yaml
+```
+
+Use USB for the first flash. Add `myair` to Home Assistant's ESPHome integration with `api_key`.
+
+For an existing ESPHome project, copy the `external_components`, `uart` and `myair` blocks from the [ATOMS3 Lite example](example.yaml). Set `source: github://hydazz/myair-esphome@main` to load the component from GitHub.
+
+## Zones
+
+List the zones to control, including any installer-designated constant zones. Home Assistant device identity follows the output number, so zones can be renamed or reordered.
+
+| Key              | Default  | Meaning                                                     |
 | ---------------- | -------- | ----------------------------------------------------------- |
-| `zone`           | Required | Physical output on the control box, 1–10                    |
-| `name`           | `Zone n` | Room device name                                            |
-| `sensor`         | `true`   | `false` gives manual damper control instead of a thermostat |
-| `sensor_uid`     | Optional | Probe UID: six hex digits, quoted                           |
+| `zone`           | Required | CB10 output, 1-10                                           |
+| `name`           | `Zone n` | Room name                                                   |
+| `sensor`         | `true`   | Use `false` for a manual damper with 5% steps               |
+| `sensor_uid`     | Optional | Quoted 6-digit hexadecimal [probe ID](#temperature-sensors) |
 | `airflow_weight` | `1`      | Relative airflow with the damper fully open                 |
 
-List every zone you want the ESP to manage, including any installer-configured constant zones. Unlisted zones are left alone.
+For equal-sized ducts, count independent feeds. Use `2` for 2 feeds or `1` for a single feed split across 2 outlets. The controller applies the installer's damper limits separately.
 
-Each room gets its own device. Temperature zones have a climate, temperature and damper sensor; zones without probes have a damper cover with 5% steps. Device identity follows the physical zone number, so names and YAML order can change.
+### Entities
 
-`airflow_weight` is a rough duct-size estimate. Two independent feeds the size of another room's one give `2`; two outlets split from one feed still share it. A 6-inch duct has about half an 8-inch duct's area. The component applies the box's maximum damper setting separately, so leave balancing out of the weight. These estimates guide reference selection and Auto fan; they don't measure airflow or pressure.
+| Zone keys                                   | Created by default | Purpose                                                                    |
+| ------------------------------------------- | ------------------ | -------------------------------------------------------------------------- |
+| `climate`, `temperature`, `damper`          | With probe         | Room range, measured temperature and damper position                       |
+| `cover`                                     | Without probe      | Manual airflow                                                             |
+| `min_damper`, `max_damper`                  | No                 | Installer balancing limits in 5% steps                                     |
+| `temperature_offset`                        | No                 | Probe calibration from -5 to +5 °C, including the setpoint sent to the box |
+| `pair_sensor`, `unpair_sensor`, `sensor_id` | No                 | Pair, remove or identify a probe                                           |
 
-### Optional Entities
-
-Zone entity keys accept a name, an ESPHome options mapping, or `false` to omit the entity. Use `{}` to enable an optional entity with its default name. For example:
+Use `{}` for the default name, a string to rename, or an ESPHome options mapping. Set a key to `false` to omit that entity while keeping the zone under control. The main climate uses `myair.climate`.
 
 ```yaml
 - zone: 1
@@ -89,52 +83,29 @@ Zone entity keys accept a name, an ESPHome options mapping, or `false` to omit t
   sensor_id: {}
 ```
 
-| Key                  | Entity      | Created by default         |
-| -------------------- | ----------- | -------------------------- |
-| `climate`            | Climate     | Temperature zones          |
-| `cover`              | Cover       | Zones without probes       |
-| `temperature`        | Sensor      | Temperature zones          |
-| `damper`             | Sensor      | Temperature zones          |
-| `min_damper`         | Number      | No                         |
-| `max_damper`         | Number      | No                         |
-| `temperature_offset` | Number      | No; temperature zones only |
-| `pair_sensor`        | Switch      | No; temperature zones only |
-| `unpair_sensor`      | Button      | No; temperature zones only |
-| `sensor_id`          | Text sensor | No; temperature zones only |
-
-`min_damper` and `max_damper` change the installer's balancing limits in 5% steps. `temperature_offset` calibrates the room by −5 to +5 °C and adjusts the setpoint sent to the box. A filter on the temperature entity only changes its published reading.
-
-Hiding an entity leaves the zone under control. The main climate can also be customised through `myair.climate`.
-
 ## Control
 
-The main climate sets mode and fan speed. You or your automations choose which rooms to request. Each room has a heat-to/cool-to range, in whole degrees with at least 2 °C between them. Main target changes apply to every temperature room, including rooms that are off. You can then adjust rooms individually. Changing mode preserves those ranges.
+The main climate sets mode and fan speed. Each room has its own Auto range in whole degrees, at least 2 °C apart. Editing the main range updates **all** temperature zones, including rooms that are off. Changing mode preserves the ranges.
 
-The **reference zone** controls the AC and its damper stays at its maximum. At startup the ESP picks the eligible room furthest past its target, even if the previous reference stayed open at shutdown. Once the reference is satisfied, another room more than 0.3 °C past its target can take over, with 10 minutes between moves. Turning the reference room off bypasses that wait.
+| Decision                              | [Control policy](components/myair/controller.cpp)                                                                                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| First boot                            | AC and configured zones start off. The CB10 keeps balancing limits and constant-zone assignments.                                                                                                                   |
+| Auto start                            | Weigh demand by estimated airflow. Start only when an eligible room needs heating or cooling.                                                                                                                       |
+| Reference room                        | Start with the room furthest past its target in the chosen direction. Its damper stays at maximum.                                                                                                                  |
+| Change reference                      | Once satisfied, hand over to a room more than 0.3 °C past its target. Wait 10 minutes between moves unless the reference is turned off.                                                                             |
+| Other rooms                           | The CB10 regulates dampers. Rooms falling behind get up to 1 °C of temporary setpoint adjustment. Saved ranges stay intact.                                                                                         |
+| Auto reversal                         | Hold direction for 15 minutes. Demand above 0.5 °C renews the hold. If only the opposite direction is needed, wait with the unit off. If both are needed, reversal requires 1 °C of opposite demand after the hold. |
+| Auto fan                              | Step up at most every 10 minutes and down every 20. Drop sooner if too few dampers are open. Manual speeds stay fixed.                                                                                              |
+| Airflow                               | Rooms at or below 15% of the largest zone's estimated airflow cannot drive the AC alone. Constant zones cover shortfalls. Keep the old path open until the CB10 confirms its replacement.                           |
+| All rooms satisfied                   | Keep regulating with the current reference. If it drops out without another call, stop the unit and keep Auto selected.                                                                                             |
+| Only manual zones on                  | Use the AC's own thermostat, saved setpoint and native Auto mode.                                                                                                                                                   |
+| Last eligible room or manual zone off | Request AC Off. Leave damper positions and the reference unchanged during fan run-on.                                                                                                                               |
 
-Other rooms use the box's proportional damper loop. The ESP can temporarily trim their setpoints by 1 °C to help rooms falling behind. When a room takes over, the ESP restores its calibrated target in the same batch that selects it as the reference. The AC gets that same target. The room's saved range never changes during regulation.
-
-In **Auto**, the ESP weighs room demand by estimated airflow to choose a starting direction. An eligible room can start the AC or replace a lost reference only when it needs heating or cooling. Once all eligible rooms are in range, the unit can finish regulating with its current reference. Losing that reference without a new call turns the AC off while Auto stays selected.
-
-The 15-minute changeover hold starts when Auto commands heating or cooling for a room. An eligible room more than 0.5 °C past its target in that direction renews the hold. If only the opposite direction is needed, Auto requests Off for the rest of the hold. Once it expires, even a small call can reverse direction. If both directions are needed, switching also requires an eligible room at least 1 °C past its opposite target.
-
-The ESPHome log records changes in Auto's decision, including the calling room, reference or remaining hold where applicable. Equipment feedback reports what the unit actually does.
-
-**Auto fan** follows demand and estimated open airflow, stepping up at most every 10 minutes and down every 20. It drops sooner if too few dampers are open. Manually selected fan speeds stay put.
-
-Heavily throttled rooms, at or below 15% of the largest zone's estimated airflow, can't become the reference or run the AC alone. They get air while another zone runs it. Installer-designated constant zones make up shortfalls in total damper opening. The ESP waits for the box to confirm the replacement air path and required constant zones before closing the old path. Damper commands only estimate airflow. See [controller.cpp](components/myair/controller.cpp) for the thresholds.
-
-Turning the last eligible room or airflow zone off requests AC Off. Shutdown leaves the dampers and reference alone because the indoor fan may still be running. With only airflow zones on, the AC uses its own thermostat and saved setpoint. Auto becomes the AC's native Auto mode.
-
-First boot starts with the AC and all configured zones off. Balancing limits and constant-zone assignments stay in the control box.
-
-Cooling, zone control and reference changes are running here. Heating, sensorless zones, constant zones and defrost still need testing with the tablet removed.
+Airflow is estimated from commands. Cooling and reference changes have been tested on the ESP32. Heating, defrost, manual zones and constant zones still need hardware verification.
 
 ### Power Feedback
 
-No compressor status flag has been identified on the bus. Without a power meter, the climate action follows the confirmed AC mode. An enabled system can therefore show Cooling while the compressor is idle.
-
-An optional sensor in watts adds Idle detection:
+To distinguish an idle compressor from active heating or cooling, add a power sensor in watts and merge `power_feedback` into the existing `myair` block.
 
 ```yaml
 sensor:
@@ -148,38 +119,48 @@ myair:
   power_feedback:
     sensor: ac_power
     idle_below: 75 W
-  # zones: ...
+  # Keep your zones here.
 ```
 
-Choose `idle_below` above your standby draw. While enabled, readings below it report Idle; readings at or above it use the confirmed mode. Confirmed Off always reports Off. Invalid or unavailable readings fall back to the mode; no new reading leaves the last value in use. Power feedback only affects the displayed activity.
+Set `idle_below` above standby draw. Power only affects reported activity.
 
-Room actions follow the system action and damper position. In heating or cooling, the box's 5% idle position reports Idle; an open reference room can still show Heating or Cooling after reaching its target. Damper position is a command, not measured heat delivery.
+| Feedback                                                | Home Assistant action       |
+| ------------------------------------------------------- | --------------------------- |
+| CB10 confirms Off                                       | Off                         |
+| Below threshold                                         | Idle                        |
+| At or above threshold, missing meter or invalid reading | Confirmed AC mode           |
+| No new reading                                          | Keep using the last reading |
+
+Room actions also follow damper position. A room at the 5% idle position shows Idle. An open reference room can still show Heating or Cooling after reaching its target.
 
 ## Temperature Sensors
 
-<img src="docs/images/temperature-sensor.jpeg" alt="temperature-sensor" width="320">
+<img src="docs/images/temperature-sensor.jpeg" alt="Probe ID marked in red" width="320">
 
-Set `sensor_uid` to the ID marked in red. If the sticker is missing, enable `pair_sensor` and `sensor_id` on the zone to read it through pairing:
+Use the ID marked in red for `sensor_uid`. If the sticker is missing, enable `pair_sensor` and `sensor_id` on the zone.
 
 1. Turn on **Pair Sensor**.
-2. Hold the probe's button until the LED flashes.
-3. **Sensor UID** shows the assignment when the box receives the probe.
+2. Hold the probe button until the LED flashes.
+3. Read **Sensor UID** when the CB10 receives the report.
 
-Pairing stops on success, failure or after 60 seconds. Pairing a probe to another zone moves it; **Unpair Sensor** removes it. Saved pairing takes precedence over YAML and is sent to the box on reconnect.
-
-The box repeats cached temperatures between RF reports. After removing a probe battery, it kept the last reading for about 10 minutes before marking the sensor absent. The component then discards that temperature. **Sensor Report Counter** exposes the probe's 8-bit counter: it advances even if temperature hasn't changed and wraps at 255.
-
-**Low Battery** follows the box's “Check Battery” flag, which can also mean a missing probe. **Sensor Error Flags** is a bitmask: `1` for a temperature sensor clash, `2` for Check Battery, `4` for a motion sensor clash.
+Pairing times out after 60 seconds. Pairing an existing probe moves it to the new zone. **Unpair Sensor** removes it. Saved assignments take precedence over YAML on reconnect.
 
 ## Diagnostics
 
-**Reference Zone**, **AC Mode** and **AC Fan** show what the box reports. The climate retains the requested mode and fan, so Auto can appear alongside Cool and Low. **AC Error** exposes equipment errors; **Activity Feedback** shows Power, Unavailable or Not configured.
+| Entity                          | What to check                                                                                 |
+| ------------------------------- | --------------------------------------------------------------------------------------------- |
+| Connected                       | Communication with the CB10. Home Assistant can retain old climate values after a disconnect. |
+| Reference Zone, AC Mode, AC Fan | What the CB10 reports. The main climate shows the requested mode and fan.                     |
+| AC Error                        | Equipment error reported by the CB10                                                          |
+| Activity Feedback               | Power, Unavailable or Not configured                                                          |
+| Low Battery                     | The box's Check Battery flag can also indicate a missing probe.                               |
+| Sensor Report Counter           | Advances on radio reports even when the temperature is unchanged. Wraps after 255.            |
+| Sensor Error Flags              | Additive flags of 1 for probe clash, 2 for Check Battery and 4 for motion sensor clash        |
+| Unconfirmed Write Batches       | Resyncs that discarded pending writes since startup. The ESPHome log lists those writes.      |
 
-**Connected** tracks communication with the box. Check it if climate values look stuck: Home Assistant 2026.11.1 retains climate values when ESPHome marks their state missing.
+The last 3 diagnostics are disabled by default. The CB10 can repeat a cached temperature for about 10 minutes after a probe loses power.
 
-**Sensor Error Flags**, **Sensor Report Counter** and **Unconfirmed Write Batches** are disabled by default in Home Assistant. The write counter counts resyncs that discarded pending writes this boot; the ESP log lists those writes.
-
-## 🧑‍💻 Development
+## Development
 
 ```sh
 mise install
@@ -190,8 +171,9 @@ mise run test
 mise run build
 ```
 
-[tests/firmware.yaml](tests/firmware.yaml) is the build config. Host tests cover the protocol and controller without hardware.
+The host tests cover the protocol and control policy. The root build compiles [tests/firmware.yaml](tests/firmware.yaml). See [Android](android/README.md) for the APK build.
 
-## 🙏 Acknowledgments
+## Acknowledgments
 
 - [cb-daemon](https://github.com/retsimx/cb-daemon) and [aa_interop](https://github.com/gundy/aa_interop) for the protocol work.
+- [Tessera for Android](https://github.com/ndom91/homeassistant_espscreen_android/blob/main/docs/ANDROID.md) for the ESPHome host build precedent.

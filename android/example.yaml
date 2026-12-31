@@ -1,0 +1,25 @@
+---
+esphome:
+  name: myair
+  friendly_name: MyAir
+
+host:
+  mac_address: "02:4D:59:41:49:52"
+
+api:
+  encryption:
+    key: !secret api_key
+
+packages:
+  tablet: !include tablet.yaml
+
+myair:
+  uart_id: cb_uart
+  zones:
+    - zone: 1
+      name: Living Room
+      sensor_uid: "01186E"
+      airflow_weight: 2
+    - zone: 9
+      name: Garage
+      sensor: false

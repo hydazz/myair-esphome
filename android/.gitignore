@@ -1,0 +1,8 @@
+# ESPHome
+/.esphome/
+/secrets.yaml
+/myair.yaml
+
+# Android
+/.gradle/
+/myair.apk

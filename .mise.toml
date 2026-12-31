@@ -1,3 +1,6 @@
+min_version = "2026.12.20"
+monorepo_root = true
+
 [tools]
 python = "3.14.10"
 uv = "0.13.6"
@@ -7,13 +10,25 @@ lefthook = "2.2.2"
 "github:oxc-project/oxc" = { version = "0.75.0", version_prefix = "oxfmt_v", matching_regex = "^oxfmt-", rename_exe = "oxfmt" }
 arbitre = "3.1.0"
 
-[settings]
-experimental = true
-pin = true
-lockfile = true
-
 [env]
 UV_PYTHON = "python"
+
+[hooks]
+postinstall = "lefthook install"
+
+[task_config]
+cascade = true
+shell = "bash -euo pipefail -c"
+
+[monorepo]
+lockfile = true
+config_roots = ["android"]
+
+[settings]
+pin = true
+lockfile = true
+lockfile_platforms = ["linux-x64", "macos-arm64"]
+task.quiet = true
 
 [tasks.deps]
 run = "uv sync --locked"
@@ -21,18 +36,20 @@ run = "uv sync --locked"
 [tasks.format]
 run = [
   "mise fmt",
+  "mise -C android fmt",
   "oxfmt .",
   "ruff check --fix components tests",
   "ruff format components tests",
-  "uv run --locked clang-format -i components/myair/*.h components/myair/*.cpp tests/*.h tests/*.cpp",
+  "uv run --locked clang-format -i android/*.h components/myair/*.h components/myair/*.cpp tests/*.h tests/*.cpp",
 ]
 
 [tasks.fmt-check]
 run = [
   "mise fmt --check",
+  "mise -C android fmt --check",
   "oxfmt --check .",
   "ruff format --check components tests",
-  "uv run --locked clang-format --dry-run --Werror components/myair/*.h components/myair/*.cpp tests/*.h tests/*.cpp",
+  "uv run --locked clang-format --dry-run --Werror android/*.h components/myair/*.h components/myair/*.cpp tests/*.h tests/*.cpp",
 ]
 
 [tasks.lint]
@@ -44,14 +61,11 @@ run = [
 
 [tasks.test]
 run = [
-  "cmake -S tests -B .build -DCMAKE_BUILD_TYPE=Debug",
-  "cmake --build .build",
-  "ctest --test-dir .build --output-on-failure",
+  "cmake -S tests -B build -DCMAKE_BUILD_TYPE=Debug",
+  "cmake --build build",
+  "ctest --test-dir build --output-on-failure",
   'uv run --locked python -m unittest discover -s tests -p "test_*.py"',
 ]
 
 [tasks.build]
 run = "uv run --locked esphome compile tests/firmware.yaml"
-
-[hooks]
-postinstall = "lefthook install"
